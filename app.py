@@ -1,91 +1,90 @@
 import streamlit as st
 import pandas as pd
-import matplotlib.pyplot as plt
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+import time
 import requests
 import io
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+import base64
 
-# ==========================================
+# ---------------------------------------------------------
 # ページ設定
-# ==========================================
-st.set_page_config(page_title="JEPX関西スポット価格＆気象モニター", layout="wide")
-st.title("⚡ JEPX関西スポット価格 ＆ 🌤️ 気象モニター")
-st.markdown("<p style='font-size: 14px; color: #666666;'>※表示価格は手数料や託送料、税を含まない金額です。気象データは大阪（関西需要中心）の情報を表示しています。</p>", unsafe_allow_html=True)
+# ---------------------------------------------------------
+st.set_page_config(
+    page_title="JPEX気象スクレイパー (自動収集版)",
+    page_icon="🌤️",
+    layout="wide"
+)
 
+# ---------------------------------------------------------
+# 地点設定
+# ---------------------------------------------------------
+STATIONS = {
+    "大阪 (関西/需要中心)": {"prec_no": 62, "block_no": 47772, "area_code": "270000"},
+    "神戸 (関西/需要副次)": {"prec_no": 63, "block_no": 47770, "area_code": "280000"},
+    "高松 (四国/PV供給)":   {"prec_no": 72, "block_no": 47891, "area_code": "370000"},
+    "福岡 (九州/PV供給)":   {"prec_no": 82, "block_no": 47807, "area_code": "400000"},
+    "名古屋 (中部/連系)":   {"prec_no": 51, "block_no": 47636, "area_code": "230000"},
+    "東京 (東京/市場心理)": {"prec_no": 44, "block_no": 47662, "area_code": "130000"},
+}
+
+# ---------------------------------------------------------
+# ユーティリティ関数
+# ---------------------------------------------------------
 def get_jst_now():
+    """日本時間の現在時刻を取得"""
     return datetime.now(ZoneInfo("Asia/Tokyo"))
 
-# ==========================================
-# データ取得機能（JEPX）
-# ==========================================
-@st.cache_data(ttl=3600)
-def load_jepx_data():
-    now = get_jst_now()
-    year = now.year
-    target_year = year - 1 if now.month <= 3 else year
-    url = f"https://www.jepx.jp/market/excel/spot_{target_year}.csv"
-    try:
-        response = requests.get(url, timeout=10)
-        response.encoding = 'shift_jis'
-        df = pd.read_csv(io.StringIO(response.text))
-        df.columns = [c.strip() for c in df.columns]
-        df['date'] = pd.to_datetime(df['年月日'], format='%Y/%m/%d')
-        return df
-    except Exception as e:
-        st.error(f"JEPXデータ取得エラー: {e}")
-        return None
-
-# ==========================================
-# データ取得機能（気象庁：過去1週間 ＆ 予報）
-# ==========================================
 def clean_jma_value(val):
+    """気象庁データの値をクリーニング"""
     if pd.isna(val): return None
     s_val = str(val).replace("]", "").replace(")", "").replace(" ", "")
     if any(x in s_val for x in ["///", "--", "×", "#", "*"]): return None
     try: return float(s_val)
-    except: return None
+    except ValueError: return s_val
 
-@st.cache_data(ttl=3600)
-def load_weather_data():
-    now = get_jst_now()
-    # 1. 過去1週間分の実績取得（大阪: prec_no=62, block_no=47772）
-    start_date = now - timedelta(days=7)
-    dates = pd.date_range(start_date.date(), now.date())
-    
-    hist_list = []
+# ---------------------------------------------------------
+# データ取得関数 (ベースロジックはそのまま活用)
+# ---------------------------------------------------------
+def fetch_historical_data_robust(station_name, prec_no, block_no, date):
+    url = f"https://www.data.jma.go.jp/obd/stats/etrn/view/hourly_s1.php?prec_no={prec_no}&block_no={block_no}&year={date.year}&month={date.month}&day={date.day}&view="
     headers = {"User-Agent": "Mozilla/5.0"}
-    for d in dates:
-        url = f"https://www.data.jma.go.jp/obd/stats/etrn/view/hourly_s1.php?prec_no=62&block_no=47772&year={d.year}&month={d.month}&day={d.day}&view="
-        try:
-            res = requests.get(url, headers=headers, timeout=5)
-            dfs = pd.read_html(io.StringIO(res.text))
-            target_df = next((df for df in dfs if 24 <= df.shape[0] <= 26), None)
-            if target_df is not None:
-                if isinstance(target_df.columns, pd.MultiIndex):
-                    target_df.columns = ["_".join([str(i) for i in col if "Unnamed" not in str(i)]) for col in target_df.columns]
-                
-                df_day = pd.DataFrame()
-                df_day['date'] = pd.to_datetime(d.date())
-                
-                # 時刻と気温を抽出
-                for c in target_df.columns:
-                    if '時' in c and 'hour' not in df_day.columns:
-                        df_day['hour'] = target_df[c].apply(clean_jma_value)
-                    elif '気温' in c and 'temp' not in df_day.columns:
-                        df_day['temp'] = target_df[c].apply(clean_jma_value)
-                
-                if 'hour' in df_day.columns and 'temp' in df_day.columns:
-                    hist_list.append(df_day)
-        except:
-            continue
-            
-    df_hist = pd.concat(hist_list, ignore_index=True) if hist_list else pd.DataFrame()
-
-    # 2. 予報データの取得（大阪: 270000）
-    df_fcst = pd.DataFrame()
     try:
-        r = requests.get("https://www.jma.go.jp/bosai/forecast/data/forecast/270000.json", timeout=5)
+        res = requests.get(url, headers=headers, timeout=10)
+        res.raise_for_status()
+        dfs = pd.read_html(io.StringIO(res.text))
+        target_df = next((df for df in dfs if 24 <= df.shape[0] <= 26), None)
+        
+        if target_df is None: return None
+
+        if isinstance(target_df.columns, pd.MultiIndex):
+            target_df.columns = ["_".join([str(i) for i in col if "Unnamed" not in str(i)]) for col in target_df.columns]
+        
+        df_new = pd.DataFrame()
+        col_map = {'hour': '時', 'temperature': '気温', 'precipitation': '降水', 
+                   'sunshine': '日照', 'solar_radiation': '日射', 'weather': '天気'}
+
+        for key, keyword in col_map.items():
+            for c in target_df.columns:
+                if keyword in c:
+                    if key != 'weather': df_new[key] = target_df[c].apply(clean_jma_value)
+                    else: df_new[key] = target_df[c].astype(str).replace("nan", "")
+                    break
+        
+        if 'hour' not in df_new.columns: return None
+        
+        df_new['datetime'] = pd.to_datetime(date.strftime('%Y-%m-%d') + ' ' + df_new['hour'].astype(str) + ':00:00', errors='coerce')
+        df_new['station'] = station_name
+        df_new['date'] = date.strftime('%Y-%m-%d')
+        cols = [c for c in ['datetime', 'station', 'date', 'hour', 'temperature', 'precipitation', 'sunshine', 'solar_radiation', 'weather'] if c in df_new.columns]
+        return df_new[cols]
+    except:
+        return None
+
+def fetch_jma_forecast(station_name, area_code):
+    url = f"https://www.jma.go.jp/bosai/forecast/data/forecast/{area_code}.json"
+    try:
+        r = requests.get(url, timeout=10)
         data = r.json()
         records = []
         if len(data) > 0:
@@ -94,126 +93,102 @@ def load_weather_data():
                 if 'temps' in s['areas'][0]:
                     t_def, temps = s['timeDefines'], s['areas'][0]['temps']
                     for i, t in enumerate(t_def):
-                        # JSTタイムゾーンを処理して日付と時間を抽出
                         dt = pd.to_datetime(t).tz_convert('Asia/Tokyo').tz_localize(None)
-                        records.append({"date": pd.to_datetime(dt.date()), "hour": dt.hour, "temp": float(temps[i])})
-            df_fcst = pd.DataFrame(records)
+                        records.append({"datetime": dt, "station": station_name, "type": "Short", "temperature": temps[i]})
+        if len(data) > 1:
+            weekly = data[1]['timeSeries']
+            w_def = weekly[0]['timeDefines']
+            w_codes = weekly[0]['areas'][0]['weatherCodes']
+            mins = weekly[1]['areas'][0]['tempsMin']
+            maxs = weekly[1]['areas'][0]['tempsMax']
+            for i, t in enumerate(w_def):
+                dt = pd.to_datetime(t).tz_convert('Asia/Tokyo').tz_localize(None)
+                records.append({"datetime": dt, "station": station_name, "type": "Weekly",
+                                "temperature_min": mins[i], "temperature_max": maxs[i], "weather_code": w_codes[i]})
+        return pd.DataFrame(records)
     except:
-        pass
-        
-    return df_hist, df_fcst
+        return pd.DataFrame()
 
-# ==========================================
-# メイン描画処理
-# ==========================================
-data_jepx = load_jepx_data()
-df_hist_w, df_fcst_w = load_weather_data()
-
-if data_jepx is not None:
+# ---------------------------------------------------------
+# 【新規】自動収集用のラッパー関数（キャッシュ付き）
+# ---------------------------------------------------------
+@st.cache_data(ttl=3600, show_spinner="過去1週間分の気象実績を自動収集しています（初回のみ数十秒かかります）...")
+def auto_collect_historical_data():
     now = get_jst_now()
-    today = now.date()
+    # 過去1週間（7日前〜昨日/今日）
+    start_date = now - timedelta(days=7)
+    dates = pd.date_range(start_date.date(), now.date())
     
-    kansai_col = 'エリアプライス関西(円/kWh)'
+    results = []
+    errors = []
     
-    # --- 現在の状況をハイライト ---
-    st.markdown("---")
-    current_slot = (now.hour * 2) + (1 if now.minute >= 30 else 0) + 1
-    start_m = 30 if now.minute >= 30 else 0
-    end_h, end_m = now.hour + (1 if start_m == 30 else 0), 0 if start_m == 30 else 30
-    time_range_str = f"{now.hour:02d}:{start_m:02d} - {end_h % 24:02d}:{end_m:02d}"
-    
-    df_today = data_jepx[data_jepx['date'] == pd.to_datetime(today)].copy()
-    current_price = "データなし"
-    if not df_today.empty:
-        try:
-            current_price = f"{df_today[df_today['時刻コード'] == current_slot][kansai_col].values[0]:.2f}"
-        except:
-            current_price = "取得中..."
+    for d in dates:
+        for s, info in STATIONS.items():
+            df = fetch_historical_data_robust(s, info['prec_no'], info['block_no'], d)
+            if df is not None and not df.empty:
+                results.append(df)
+            else:
+                errors.append({"station": s, "date": d.date(), "reason": "取得失敗"})
+            time.sleep(0.5) # サーバー負荷軽減のウェイト
+            
+    final_df = pd.concat(results, ignore_index=True) if results else pd.DataFrame()
+    return final_df, errors
 
-    st.markdown(f"""
-    <div style="background-color: #f8f9fa; padding: 20px; border-radius: 10px; text-align: center; border: 2px solid #e0e0e0;">
-        <p style="font-size: 20px; margin: 0; color: #333;">現在時刻: <strong>{now.strftime('%H:%M')}</strong> ｜ 当該時間帯: <strong>{time_range_str}</strong></p>
-        <h1 style="font-size: 56px; color: #D35400; margin: 10px 0;">現在単価: {current_price} <span style="font-size: 24px;">円/kWh</span></h1>
-    </div>
-    """, unsafe_allow_html=True)
-    st.markdown("---")
+@st.cache_data(ttl=3600, show_spinner="最新の気象予報を自動収集しています...")
+def auto_collect_forecast_data():
+    results = []
+    for s, info in STATIONS.items():
+        df = fetch_jma_forecast(s, info['area_code'])
+        if not df.empty:
+            results.append(df)
+        time.sleep(0.5)
+    return pd.concat(results, ignore_index=True) if results else pd.DataFrame()
 
-    # --- タブ表示 ---
-    tab_today, tab_tomorrow, tab_yesterday = st.tabs(["📊 本日の推移", "📅 明日の推移", "⏪ 昨日の実績"])
-    
-    target_dates = {
-        "本日": {"tab": tab_today, "date": today},
-        "明日": {"tab": tab_tomorrow, "date": today + timedelta(days=1)},
-        "昨日": {"tab": tab_yesterday, "date": today - timedelta(days=1)}
-    }
+# ---------------------------------------------------------
+# Streamlit UI (メイン表示部)
+# ---------------------------------------------------------
+st.title("🌤️ JPEX気象データ 自動収集ツール")
+st.markdown("**アプリ起動時に「過去1週間の実績」と「最新の予報」を全自動で取得します。**")
 
-    for label, info in target_dates.items():
-        with info["tab"]:
-            target_date = info["date"]
-            st.subheader(f"{label}のデータ ({target_date.strftime('%Y/%m/%d')})")
-            
-            # JEPXデータの抽出
-            df_target = data_jepx[data_jepx['date'] == pd.to_datetime(target_date)].copy()
-            
-            # 気象データの抽出（昨日は実績、明日は予報、本日は実績＋予報）
-            df_w = pd.DataFrame()
-            if label == "昨日" and not df_hist_w.empty:
-                df_w = df_hist_w[df_hist_w['date'] == pd.to_datetime(target_date)]
-            elif label == "明日" and not df_fcst_w.empty:
-                df_w = df_fcst_w[df_fcst_w['date'] == pd.to_datetime(target_date)]
-            elif label == "本日":
-                w_hist = df_hist_w[df_hist_w['date'] == pd.to_datetime(target_date)] if not df_hist_w.empty else pd.DataFrame()
-                w_fcst = df_fcst_w[df_fcst_w['date'] == pd.to_datetime(target_date)] if not df_fcst_w.empty else pd.DataFrame()
-                df_w = pd.concat([w_hist, w_fcst]).drop_duplicates(subset=['hour'], keep='first').sort_values('hour')
-            
-            if df_target.empty:
-                st.info("💡 電力価格データがまだ公開されていません（毎日10:00〜11:00頃更新）")
-                # 価格がなくても天気予報だけはグラフに出す
-                if not df_w.empty:
-                    fig, ax2 = plt.subplots(figsize=(8, 3))
-                    ax2.plot(df_w['hour'], df_w['temp'], marker='s', color='#2980B9', linestyle=':', label='Temperature')
-                    ax2.set_ylabel("Temp (°C)", color='#2980B9')
-                    ax2.set_xlabel("Time (Hour)")
-                    ax2.grid(True, alpha=0.3)
-                    ax2.set_xticks(range(0, 25, 2))
-                    st.pyplot(fig)
-                continue
-                
-            df_target['hour_val'] = (df_target['時刻コード'] - 1) * 0.5
-            
-            col1, col2 = st.columns([1, 2.5])
-            with col1:
-                avg_price = round(df_target[kansai_col].mean(), 2)
-                st.metric(label="電力 平均単価", value=f"{avg_price} 円/kWh")
-                if not df_w.empty:
-                    max_temp = df_w['temp'].max()
-                    st.metric(label="最高気温", value=f"{max_temp} °C")
-            
-            with col2:
-                # 2軸グラフの作成
-                fig, ax1 = plt.subplots(figsize=(8, 3))
-                color = '#E67E22' if label == "本日" else '#7F8C8D' if label == "昨日" else '#8E44AD'
-                
-                # 電力価格（左軸）
-                ax1.plot(df_target['hour_val'], df_target[kansai_col], marker='o', color=color, label='Power Price')
-                ax1.set_ylabel("Price (Yen/kWh)", color=color)
-                ax1.tick_params(axis='y', labelcolor=color)
-                ax1.set_xlabel("Time (Hour)")
-                ax1.grid(True, alpha=0.3)
-                ax1.set_xticks(range(0, 25, 2))
-                
-                if label == "本日":
-                    ax1.axvline(x=(current_slot-1)*0.5, color='red', linestyle='--', alpha=0.7)
-                
-                # 気温（右軸）
-                if not df_w.empty:
-                    ax2 = ax1.twinx()
-                    ax2.plot(df_w['hour'], df_w['temp'], marker='s', color='#2980B9', linestyle=':', label='Temperature')
-                    ax2.set_ylabel("Temp (°C)", color='#2980B9')
-                    ax2.tick_params(axis='y', labelcolor='#2980B9')
-                
-                st.pyplot(fig)
-                plt.close(fig)
+# バックグラウンドで自動収集を実行（キャッシュが効くので2回目以降は一瞬）
+df_hist, hist_errors = auto_collect_historical_data()
+df_fcst = auto_collect_forecast_data()
 
-else:
-    st.error("データの読み込みに失敗しました。")
+tab1, tab2, tab3 = st.tabs(["📊 過去1週間の実績", "🔮 最新の予報", "📈 エラーログ"])
+
+# --- タブ1: 過去実績 ---
+with tab1:
+    st.header("📊 過去1週間の実績データ")
+    if not df_hist.empty:
+        st.success(f"✅ 取得完了: 全 {len(df_hist):,} 件")
+        st.dataframe(df_hist, use_container_width=True)
+        
+        # ダウンロードボタン
+        csv = df_hist.to_csv(index=False).encode('utf-8-sig')
+        filename = f"weather_historical_1week_{get_jst_now().strftime('%Y%m%d_%H%M')}.csv"
+        st.download_button(label="📥 実績データをCSVでダウンロード", data=csv, file_name=filename, mime="text/csv", type="primary")
+    else:
+        st.error("データを取得できませんでした。")
+
+# --- タブ2: 予報 ---
+with tab2:
+    st.header("🔮 最新の予報データ")
+    if not df_fcst.empty:
+        st.success(f"✅ 取得完了: 全 {len(df_fcst):,} 件")
+        st.dataframe(df_fcst, use_container_width=True)
+        
+        # ダウンロードボタン
+        csv_fcst = df_fcst.to_csv(index=False).encode('utf-8-sig')
+        filename_fcst = f"weather_forecast_{get_jst_now().strftime('%Y%m%d_%H%M')}.csv"
+        st.download_button(label="📥 予報データをCSVでダウンロード", data=csv_fcst, file_name=filename_fcst, mime="text/csv", type="primary")
+    else:
+        st.error("予報データを取得できませんでした。")
+
+# --- タブ3: ログ ---
+with tab3:
+    st.header("📈 取得エラーログ")
+    if hist_errors:
+        st.warning(f"一部のデータ取得に失敗しました ({len(hist_errors)}件)")
+        st.dataframe(pd.DataFrame(hist_errors), use_container_width=True)
+    else:
+        st.success("すべてのデータを正常に取得しました。エラーはありません。")
